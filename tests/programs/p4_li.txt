@@ -1,0 +1,5 @@
+LI r1, 12345
+LI r0, 42           # must not change
+LI r2, -1
+LI r3, 0
+DUMP_PROCESSOR_STATE

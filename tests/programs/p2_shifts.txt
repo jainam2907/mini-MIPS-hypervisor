@@ -1,0 +1,6 @@
+ADDI r7, r0, -63          # 0xFFFFFFC1 (32-bit)
+SLL  r12, r7, 10          # -> 0xFFFF0400 = -64512
+ADDI r8, r0, 9
+SRL  r13, r8, 10          # -> 0
+SLL  r14, r8, 42          # shift amount masked to 10 (42 & 31 = 10) -> 9 << 10 = 9216
+DUMP_PROCESSOR_STATE

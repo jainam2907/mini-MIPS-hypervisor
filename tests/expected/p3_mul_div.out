@@ -1,0 +1,6 @@
+R3=-21
+# After MULT 7 * -3 => product -21 => LO=-21, HI=-1 (sign-extended view)
+LO=-21
+HI=-1
+# After DIV 20/6 => LO=3, HI=2
+# DIV by zero should not change HI/LO

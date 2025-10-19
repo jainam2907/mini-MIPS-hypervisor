@@ -1,0 +1,21 @@
+ADDI r1, r0, 7
+ADDI r2, r0, -3
+
+# MUL: low 32 -> r3
+MUL  r3, r1, r2          # r3 = -21
+
+# MULT: 64-bit -> HI/LO
+MULT r1, r2              # HI:LO = 7 * -3
+DUMP_PROCESSOR_STATE     # <-- verify HI=-1, LO=-21 here
+
+# DIV: quotient->LO, remainder->HI
+ADDI r4, r0, 20
+ADDI r5, r0, 6
+DIV  r4, r5              # q=3, r=2
+DUMP_PROCESSOR_STATE     # <-- verify HI=2, LO=3 here
+
+# DIV by zero leaves HI/LO unchanged; warn
+ADDI r6, r0, 1
+ADDI r7, r0, 0
+DIV  r6, r7
+DUMP_PROCESSOR_STATE     # <-- HI/LO should remain 2/3

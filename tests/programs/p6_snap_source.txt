@@ -1,0 +1,5 @@
+ADDI r1, r0, 5                      # PC: 0
+ADDI r2, r0, 3                      # PC: 1
+SNAPSHOT tests/tmp/vm1-snap.txt     # PC: 2
+ADD  r3, r1, r2                     # PC: 3
+DUMP_PROCESSOR_STATE                # PC: 4

@@ -1,0 +1,10 @@
+# add/sub/and/or/xor + immediates; r0 must remain 0
+ADDI r1, r0, 6
+ADDI r2, r0, 9
+ADD  r3, r1, r2      # 15
+SUB  r4, r2, r1      # 3
+ANDI r5, r3, 12      # 15 & 12 = 12
+ORI  r6, r4, 0       # 3 | 0 = 3
+XOR  r7, r3, r4      # 15 ^ 3 = 12
+MOV  r0, r7          # should NOT change r0
+DUMP_PROCESSOR_STATE
