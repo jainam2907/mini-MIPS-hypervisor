@@ -1,0 +1,4 @@
+# Receiver reconstructs full program and continues after MIGRATE.
+# (No special lines needed; the receiver will re-parse what the sender sends.)
+# This file exists only to keep folder symmetry; not used directly by P8.
+DUMP_PROCESSOR_STATE
