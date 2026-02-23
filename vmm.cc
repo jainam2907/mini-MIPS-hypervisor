@@ -1,38 +1,60 @@
-/*
- *  - Phase 1:
- *      * Per-VM config files: run with multiple VMs via -v <config_vmX>
- *      * Config keys:
- *          - vm_binary=<path to assembly>
- *          - vm_exec_slice_in_instructions=<N>   (optional; last one wins)
- *      * Arithmetic & logical ops: ADD, ADDI, SUB, AND, ANDI, OR, ORI, XOR, XORI, SLT, SLTI
- *      * MOV, LI
- *      * Shifts: SLL, SRL
- *      * Multiply/Divide: MUL (dst = low 32), MULT (HI/LO), DIV (HI/LO)
- *      * DUMP_PROCESSOR_STATE → one register per line: R0=.., R1=.., ... + PC/HI/LO
- *  - Phase 2:
- *      * SNAPSHOT <file> → saves CPU state (binary), resumes after SNAPSHOT when restored
- *      * Start VM from snapshot with -s <snapshot_file> (mixed -v/-s order supported)
- *  - Phase 3:
- *      * Live migration:
- *        - Sender: MIGRATE [IP:PORT]  (sends program text + CPU(pc+1) to receiver, halts locally on success)
- *        - Receiver mode: ./vmm -p <port> (accepts one VM, resumes execution)
+/**
+ * @file vmm.cc
+ * @brief MIPS Virtual Machine Monitor - Instruction-Level Hypervisor
+ * 
+ * This file implements a software-based hypervisor that emulates a MIPS processor
+ * at the instruction level. It demonstrates core virtualization concepts including:
+ * - CPU state emulation (registers, PC, HI/LO)
+ * - Multi-VM time-sliced scheduling
+ * - State persistence (snapshots)
+ * - Live VM migration over TCP/IP networks
  *
- * Usage:
- *   Sender mode:
+ * ARCHITECTURE:
+ *   Layer 1: CPU Emulator - Register file, PC, instruction execution
+ *   Layer 2: VM Abstraction - Program + CPU + execution state
+ *   Layer 3: Hypervisor - Multi-VM time-sliced scheduling
+ *   Layer 4: Distribution - Snapshot (disk) + Migration (network)
+ *
+ * PHASE 1 - Instruction-Level Virtual Machine:
+ *   - Per-VM config files: run with multiple VMs via -v <config_vmX>
+ *   - Config keys:
+ *       vm_binary=<path to assembly>
+ *       vm_exec_slice_in_instructions=<N> (optional; last one wins)
+ *   - Arithmetic & logical ops: ADD, ADDI, SUB, AND, ANDI, OR, ORI, XOR, XORI, SLT, SLTI
+ *   - Data movement: MOV, LI
+ *   - Shifts: SLL, SRL
+ *   - Multiply/Divide: MUL (dst = low 32), MULT (HI/LO), DIV (HI/LO)
+ *   - Debug: DUMP_PROCESSOR_STATE → one register per line: R0=.., R1=.., ... + PC/HI/LO
+ *
+ * PHASE 2 - Snapshot Support:
+ *   - SNAPSHOT <file> → saves CPU state (binary), resumes after SNAPSHOT when restored
+ *   - Start VM from snapshot with -s <snapshot_file> (mixed -v/-s order supported)
+ *   - Binary format: all 32 registers + PC + HI + LO (272 bytes)
+ *
+ * PHASE 3 - Live Migration:
+ *   - Sender: MIGRATE [IP:PORT] (sends program text + CPU(pc+1) to receiver, halts locally on success)
+ *   - Receiver mode: ./vmm -p <port> (accepts one VM, resumes execution)
+ *   - Wire protocol: magic header + line count + source lines + CPU state
+ *
+ * USAGE:
+ *   Sender mode (normal execution):
  *     ./vmm -v config_vm1.txt [-s vm1.snap] -v config_vm2.txt [-s vm2.snap] ...
  *
  *   Receiver mode (for migration):
  *     ./vmm -p 9100
  *
- * Example assembly (sender):
+ * EXAMPLE ASSEMBLY (sender):
  *   LI r1, 42
  *   MIGRATE [127.0.0.1:9100]
  *   ADDI r2, r1, 1
  *   DUMP_PROCESSOR_STATE
  *
- * Build:
+ * BUILD:
  *   g++ -std=c++17 -O2 -Wall -Wextra -o vmm vmm.cc
  *   (On very old GCC, you might need -lstdc++fs for <filesystem>.)
+ *
+ * @version 1.0
+ * @date 2025
  */
 
 #include <array>
@@ -59,7 +81,17 @@
 
 using namespace std;
 
-// --------------------------- Utility ---------------------------
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+// General-purpose helper functions for string manipulation, file I/O,
+// and label processing.
+
+/**
+ * @brief Trim whitespace from both ends of a string
+ * @param s Input string to trim
+ * @return New string with leading and trailing whitespace removed
+ */
 static inline string trim(const string &s){
     size_t i=0,j=s.size();
     while(i<j && isspace((unsigned char)s[i])) ++i;
@@ -67,6 +99,14 @@ static inline string trim(const string &s){
     return s.substr(i,j-i);
 }
 
+/**
+ * @brief Split a string by commas and whitespace, respecting brackets
+ * @param line Input string to split
+ * @return Vector of tokens
+ * 
+ * This function splits assembly operands while preserving bracketed content
+ * like [IP:PORT] intact. Used for parsing instruction operands.
+ */
 static inline vector<string> splitCommaWS(const string &line){
     vector<string> out; string tok; bool inBrackets=false;
     for(char c: line){
@@ -79,6 +119,14 @@ static inline vector<string> splitCommaWS(const string &line){
     return out;
 }
 
+/**
+ * @brief Ensure parent directory exists for a given file path
+ * @param filepath Full path to the file
+ * @param who Context string for error messages (e.g., VM name)
+ * @return true if directory exists or was successfully created, false otherwise
+ * 
+ * Creates intermediate directories as needed. Used before writing snapshots.
+ */
 static bool ensureParentDirExists(const std::string& filepath, const std::string& who){
     std::error_code ec;
     std::filesystem::path p(filepath);
@@ -91,6 +139,17 @@ static bool ensureParentDirExists(const std::string& filepath, const std::string
     return false;
 }
 
+/**
+ * @brief Strip leading label from assembly line if present
+ * @param line Assembly line (modified in place)
+ * @return true if label was found and stripped, false otherwise
+ * 
+ * Labels must be at start of line, match [A-Za-z_]\w*: format, and have
+ * no whitespace before the colon. After stripping, the remainder is trimmed.
+ * 
+ * Example:
+ *   "loop: ADDI r1, r1, 1" -> "ADDI r1, r1, 1"
+ */
 static bool stripLeadingLabelIfAny(string &line) {
     // label must be at start, before any whitespace, and match [A-Za-z_]\w*:
     size_t colon = line.find(':');
@@ -116,8 +175,19 @@ static bool stripLeadingLabelIfAny(string &line) {
     return true;
 }
 
+// ============================================================================
+// INSTRUCTION SET ARCHITECTURE (ISA)
+// ============================================================================
+// Defines the opcodes, instruction structure, CPU state, and VM structure
+// for the MIPS subset supported by this emulator.
 
-// --------------------------- ISA ---------------------------
+/**
+ * @enum Op
+ * @brief Operation codes for all supported MIPS instructions
+ * 
+ * Includes arithmetic, logical, shift, multiply/divide, and special operations
+ * (DUMP, SNAPSHOT, MIGRATE).
+ */
 enum class Op {
     NOP,
     ADD, ADDI, SUB,
@@ -134,30 +204,72 @@ enum class Op {
     MIGRATE
 };
 
+/**
+ * @struct Instr
+ * @brief Represents a single decoded instruction
+ * 
+ * Contains the operation type, register operands, immediate value,
+ * string argument (for SNAPSHOT/MIGRATE), and the original source line.
+ */
 struct Instr{
     Op op{Op::NOP};
     int rd{-1}, rs{-1}, rt{-1};
     long long imm{0};
     string sarg; // filename or [ip:port]
-    string raw;
+    string raw;          // Original source line for debugging
 };
 
-// --------------------------- CPU/VM State ---------------------------
+// ============================================================================
+// CPU AND VM STATE STRUCTURES
+// ============================================================================
+
+/**
+ * @struct CPU
+ * @brief Represents the complete processor state
+ * 
+ * Maintains 32 general-purpose registers (R0 always zero), program counter,
+ * and HI/LO registers for multiply/divide operations. All values are 64-bit
+ * signed integers to handle MIPS32 operations with sign extension.
+ */
 struct CPU {
     array<int64_t,32> r{};
     uint64_t pc{0};
-    int64_t hi{0}, lo{0};
+    int64_t hi{0}, lo{0};    // High/low registers for multiply/divide
 };
 
+/**
+ * @struct VM
+ * @brief Represents a complete virtual machine instance
+ * 
+ * Encapsulates the VM's identity, program instructions, source code
+ * (needed for migration), CPU state, and execution status.
+ */
 struct VM {
     string name;
     vector<Instr> prog;
     vector<string> source_lines;
     CPU cpu;
-    bool halted{false};
+    bool halted{false};      // True when VM has finished execution
 };
 
-// --------------------------- Parser ---------------------------
+// ============================================================================
+// INSTRUCTION PARSER
+// ============================================================================
+// Parses assembly text into executable instruction structures. Supports
+// multiple register naming conventions and validates instruction formats.
+
+/**
+ * @brief Extract register index from various naming formats
+ * @param tok Register token (e.g., "r1", "$15", "R31", "$zero")
+ * @return Register index 0-31, or -1 if invalid
+ * 
+ * Supported formats:
+ *   - Bare number: "0", "15", "31"
+ *   - With r prefix: "r0", "R15"
+ *   - With $ prefix: "$0", "$31"
+ *   - Dollar and r: "$r0", "$R15"
+ *   - Special names: "$zero" (register 0)
+ */
 static int regIndex(const string &tok){
     string t=tok;
     if(!t.empty() && (t[0]=='$' || t[0]=='r' || t[0]=='R')){
@@ -169,6 +281,14 @@ static int regIndex(const string &tok){
     return -1;
 }
 
+/**
+ * @brief Parse opcode string to operation enum
+ * @param s Opcode string (case-insensitive)
+ * @return Corresponding Op enum value, or Op::NOP if unknown
+ * 
+ * Recognizes all supported MIPS instructions including pseudo-ops (LI)
+ * and special operations (DUMP, SNAPSHOT, MIGRATE).
+ */
 static Op parseOp(const string &s){
     string t=s; for(char &c: t) c = (char)toupper((unsigned char)c);
     if(t=="ADD") return Op::ADD;
@@ -196,7 +316,17 @@ static Op parseOp(const string &s){
     return Op::NOP;
 }
 
-// Common parsing switch used by both file and lines parsers
+/**
+ * @brief Parse operands for a single instruction
+ * @param toks Tokenized instruction (opcode and operands)
+ * @param ins Instruction structure to populate (op field must be set)
+ * @param vmname VM name for error messages
+ * @param lineno Line number for error messages
+ * @return true on success, throws runtime_error on parse errors
+ * 
+ * Validates operand count and register names for each instruction type.
+ * This is a common helper used by both file and line-based parsers.
+ */
 static bool parseOne(const vector<string>& toks, Instr& ins, string vmname, size_t lineno){
     auto needReg=[&](const string &tt){
         int r=regIndex(tt);
@@ -273,6 +403,18 @@ static bool parseOne(const vector<string>& toks, Instr& ins, string vmname, size
     return true;
 }
 
+/**
+ * @brief Parse assembly program from a file
+ * @param path Path to assembly source file
+ * @param out Vector to receive parsed instructions
+ * @param vmname VM name for error messages
+ * @param linesOut Optional vector to receive source lines (for migration)
+ * @return true on success, false on error
+ * 
+ * Reads assembly file line by line, stripping comments and labels,
+ * parsing each instruction. Optionally captures source lines for later
+ * transmission during migration.
+ */
 static bool parseProgram(const string &path, vector<Instr> &out, string vmname, vector<string>* linesOut){
     ifstream in(path);
     if(!in) { cerr << "["<<vmname<<"] Failed to open "<<path<<"\n"; return false; }
@@ -303,6 +445,16 @@ static bool parseProgram(const string &path, vector<Instr> &out, string vmname, 
     return true;
 }
 
+/**
+ * @brief Parse assembly program from an in-memory line vector
+ * @param lines Vector of source lines
+ * @param out Vector to receive parsed instructions
+ * @param vmname VM name for error messages
+ * @return true on success, false on error
+ * 
+ * Used by the migration receiver to parse a program transmitted over the network.
+ * Similar to parseProgram() but operates on pre-loaded lines instead of a file.
+ */
 static bool parseProgramFromLines(const vector<string>& lines, vector<Instr>& out, string vmname){
     size_t lineno=0;
     for (const string& src : lines){
@@ -325,7 +477,19 @@ static bool parseProgramFromLines(const vector<string>& lines, vector<Instr>& ou
     return true;
 }
 
-// --------------------------- Execution ---------------------------
+// ============================================================================
+// INSTRUCTION EXECUTION
+// ============================================================================
+// Implements the fetch-decode-execute cycle for all supported instructions.
+// Includes network helpers for migration and state dump functionality.
+
+/**
+ * @brief Print complete CPU state to stdout
+ * @param vm VM whose state to dump
+ * 
+ * Outputs all 32 registers (R0-R31), program counter (PC), and HI/LO registers.
+ * Format: one register per line (R0=value\n).
+ */
 static void dumpState(const VM &vm){
     cout << "==== DUMP_PROCESSOR_STATE (" << vm.name << ") ====" << "\n";
     for(int i=0;i<32;++i){
@@ -337,6 +501,15 @@ static void dumpState(const VM &vm){
     cout << string(48,'-') << "\n";
 }
 
+/**
+ * @brief Send all bytes from buffer over socket (handles partial sends)
+ * @param fd Socket file descriptor
+ * @param buf Buffer to send
+ * @param len Number of bytes to send
+ * @return true if all bytes sent successfully, false on error
+ * 
+ * Loops until all data is transmitted, handling EAGAIN/EINTR conditions.
+ */
 static bool sendAll(int fd, const void* buf, size_t len){
     const char* p = static_cast<const char*>(buf);
     while(len){
@@ -346,6 +519,16 @@ static bool sendAll(int fd, const void* buf, size_t len){
     }
     return true;
 }
+
+/**
+ * @brief Receive all bytes into buffer from socket (handles partial receives)
+ * @param fd Socket file descriptor
+ * @param buf Buffer to receive into
+ * @param len Number of bytes to receive
+ * @return true if all bytes received successfully, false on error
+ * 
+ * Loops until all data is received or connection is closed.
+ */
 static bool recvAll(int fd, void* buf, size_t len){
     char* p = static_cast<char*>(buf);
     while(len){
@@ -355,6 +538,16 @@ static bool recvAll(int fd, void* buf, size_t len){
     }
     return true;
 }
+
+/**
+ * @brief Parse bracketed IP:PORT string
+ * @param bracket Input string in format [IP:PORT] or [hostname:PORT]
+ * @param host Output: extracted host/IP
+ * @param port Output: extracted port
+ * @return true if successfully parsed, false otherwise
+ * 
+ * Example: "[192.168.1.100:9100]" -> host="192.168.1.100", port="9100"
+ */
 static bool parseIpPort(const string& bracket, string& host, string& port){
     if (bracket.size()<3 || bracket.front()!='[' || bracket.back()!=']') return false;
     string inner = bracket.substr(1, bracket.size()-2);
@@ -362,6 +555,16 @@ static bool parseIpPort(const string& bracket, string& host, string& port){
     host = inner.substr(0,pos); port = inner.substr(pos+1);
     return !host.empty() && !port.empty();
 }
+
+/**
+ * @brief Establish TCP connection to remote host
+ * @param host Hostname or IP address
+ * @param port Port number as string
+ * @return Socket file descriptor on success, -1 on failure
+ * 
+ * Uses getaddrinfo() to support both IPv4 and IPv6. Tries all resolved
+ * addresses until a connection succeeds.
+ */
 static int connectTcp(const string& host, const string& port){
     addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
     addrinfo* res=nullptr;
@@ -377,6 +580,22 @@ static int connectTcp(const string& host, const string& port){
     return -1;
 }
 
+/**
+ * @brief Execute one instruction for a VM
+ * @param vm Virtual machine to execute
+ * 
+ * Performs the fetch-decode-execute cycle:
+ * 1. Fetch instruction at PC
+ * 2. Execute operation, updating CPU state
+ * 3. Handle special operations (DUMP, SNAPSHOT, MIGRATE)
+ * 4. Increment PC
+ * 
+ * For SNAPSHOT: Saves CPU state to file with PC+1 (resume after snapshot)
+ * For MIGRATE: Connects to receiver, transmits program+state, halts local VM
+ * For DUMP: Prints complete CPU state
+ * 
+ * Register R0 is always read as zero and writes to it are ignored.
+ */
 static void execOne(VM &vm){
     if(vm.halted) return;
     if(vm.cpu.pc >= vm.prog.size()){ vm.halted=true; return; }
@@ -509,14 +728,40 @@ static void execOne(VM &vm){
     vm.cpu.pc++;
 }
 
-// --------------------------- Config & CLI ---------------------------
+// ============================================================================
+// CONFIGURATION AND COMMAND-LINE INTERFACE
+// ============================================================================
+// Parses command-line arguments, loads VM configurations, and manages
+// the pairing of config files with snapshot files.
+
+/**
+ * @struct CLI
+ * @brief Parsed command-line arguments
+ * 
+ * Stores VM config files, snapshot files (paired with configs), and
+ * server port for receiver mode.
+ */
 struct CLI {
     vector<string> vmConfigFiles;
     vector<string> vmSnapshots;
     int serverPort{-1};         // -1 = no receiver
-    bool receiverOnly{false};
+    bool receiverOnly{false};   // True if running in receiver-only mode
 };
 
+/**
+ * @brief Load VM configuration from file
+ * @param path Configuration file path
+ * @param vmBinaryOut Output: path to VM binary (assembly file)
+ * @param sliceOut Output: instruction slice count
+ * @param hasSliceOut Output: true if slice was specified
+ * @return true on success, false on error
+ * 
+ * Config file format:
+ *   vm_binary=<path>
+ *   vm_exec_slice_in_instructions=<number>
+ * 
+ * Lines starting with # are comments. Unknown keys are ignored.
+ */
 static bool loadVMConfig(const string &path, string &vmBinaryOut, int &sliceOut, bool &hasSliceOut){
     hasSliceOut = false; vmBinaryOut.clear();
     ifstream in(path);
@@ -541,6 +786,23 @@ static bool loadVMConfig(const string &path, string &vmBinaryOut, int &sliceOut,
     return true;
 }
 
+/**
+ * @brief Parse command-line arguments
+ * @param argc Argument count
+ * @param argv Argument vector
+ * @return Parsed CLI structure
+ * 
+ * Supports:
+ *   -v <config>     Add VM from config file
+ *   -s <snapshot>   Associate snapshot with nearest VM
+ *   -p <port>       Run in receiver mode on port
+ *   -h              Display help
+ * 
+ * Mixed -v/-s order is supported. Snapshots pair with the nearest
+ * preceding or following -v argument.
+ * 
+ * Sender and receiver modes are mutually exclusive.
+ */
 static CLI parseCLI(int argc, char **argv){
     CLI cli;
     deque<string> pendingSnaps;
@@ -599,6 +861,14 @@ static CLI parseCLI(int argc, char **argv){
     return cli;
 }
 
+/**
+ * @brief Restore VM CPU state from snapshot file if provided
+ * @param vm Virtual machine to restore into
+ * @param snap Snapshot file path (empty string = no restore)
+ * 
+ * Reads binary CPU structure from file and replaces VM's CPU state.
+ * If file doesn't exist or read fails, VM starts from beginning (PC=0).
+ */
 static void restoreSnapshotIfAny(VM &vm, const string &snap){
     if(snap.empty()) return;
     ifstream in(snap, ios::binary);
@@ -611,7 +881,26 @@ static void restoreSnapshotIfAny(VM &vm, const string &snap){
     cout << "["<<vm.name<<"] Restored from snapshot '"<<snap<<"' (pc="<<vm.cpu.pc<<")\n";
 }
 
-// --------------------------- Receiver (Phase 3) ---------------------------
+// ============================================================================
+// MIGRATION RECEIVER
+// ============================================================================
+// Implements the receiver side of live VM migration. Listens on a TCP port,
+// accepts incoming migration, reconstructs VM, and continues execution.
+
+/**
+ * @brief Run in receiver mode to accept migrated VM
+ * @param port TCP port to listen on
+ * @return true on successful execution, false on error
+ * 
+ * Protocol:
+ * 1. Listen on port and accept one connection
+ * 2. Read magic header "MMIG1"
+ * 3. Read line count and source lines
+ * 4. Read CPU state
+ * 5. Parse program and execute until completion
+ * 
+ * Runs single VM to completion after receiving migration.
+ */
 static bool runReceiver(uint16_t port){
     int s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s<0){ cerr << "[RECV] socket() failed: " << strerror(errno) << "\n"; return false; }
@@ -661,9 +950,38 @@ static bool runReceiver(uint16_t port){
     return true;
 }
 
-// --------------------------- Scheduler ---------------------------
+// ============================================================================
+// HYPERVISOR SCHEDULER
+// ============================================================================
+// Main entry point. Implements time-sliced round-robin scheduling for
+// multiple VMs, executing each for a configurable instruction quantum.
+
+/**
+ * @struct Config
+ * @brief Global execution configuration
+ */
 struct Config { int slice{5}; bool sliceSet{false}; };
 
+/**
+ * @brief Main entry point for VMM
+ * @param argc Argument count
+ * @param argv Argument vector
+ * @return 0 on success, non-zero on error
+ * 
+ * Execution flow:
+ * 1. Parse command-line arguments
+ * 2. If receiver mode: run receiver and exit
+ * 3. Otherwise (sender mode):
+ *    a. Load all VM configurations
+ *    b. Parse assembly programs
+ *    c. Restore from snapshots if specified
+ *    d. Execute round-robin time-sliced scheduling:
+ *       - Give each VM N instructions per quantum
+ *       - Continue until all VMs are halted
+ * 
+ * Time slicing simulates concurrent execution. The last
+ * vm_exec_slice_in_instructions value from any config applies to all VMs.
+ */
 int main(int argc, char **argv){
     ios::sync_with_stdio(false); cin.tie(nullptr);
 
