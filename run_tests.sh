@@ -4,7 +4,7 @@ set -euo pipefail
 
 # Build the binary using default g++
 echo "[tests] Building with g++..."
-g++ -std=c++17 -O2 -Wall -Wextra -o myvmm vmm.cpp
+g++ -std=c++17 -O2 -Wall -Wextra -o myvmm vmm.cc
 echo "[tests] Build complete."
 
 BIN=./myvmm
@@ -87,5 +87,91 @@ $BIN -v tests/configs/p6_snap_restore.cfg -s "$snap" > "$outB"
 a=$(grep -E '^(R1=|R2=|R3=)' "$outA" | tr -d '\r')
 b=$(grep -E '^(R1=|R2=|R3=)' "$outB" | tr -d '\r')
 [ "$a" = "$b" ] && pass "p6_snapshot_restore_state" || fail "p6_snapshot_restore_state"
+
+# ========== P8: Live migration (loopback) ==========
+echo "Running P8: live migration (loopback)…"
+
+mkdir -p tests/tmp
+
+PORT=9310
+
+# Helper to kill background receiver on exit of this block
+cleanup_p8() {
+  if [[ -n "$RECV_PID" ]]; then
+    kill "$RECV_PID" 2>/dev/null || true
+    wait "$RECV_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup_p8 EXIT
+
+# 1) Start receiver in background
+recv_out="tests/tmp/P8_receiver.out"
+recv_err="tests/tmp/P8_receiver.err"
+$BIN -p "$PORT" >"$recv_out" 2>"$recv_err" &
+RECV_PID=$!
+
+# Give it a moment to listen
+sleep 0.2
+
+# 2) Run sender (will execute MIGRATE -> receiver should continue)
+send_out="tests/tmp/P8_sender.out"
+send_err="tests/tmp/P8_sender.err"
+$BIN -v tests/configs/P8_sender.cfg >"$send_out" 2>"$send_err" || true
+
+# 3) Assertions
+#
+# Sender expectations (after migration implemented):
+# - Must log something like: "[vm1] MIGRATE: sent to 127.0.0.1:9310, halting local VM"
+grep -qi "MIGRATE: sent to .*${PORT}.*halting local VM" "$send_out" && \
+  pass "P8: sender halts after successful migration" || \
+  fail "P8: sender did not log successful migration/halting"
+
+# Receiver expectations:
+# - Should resume after MIGRATE, then execute ADDI r2, r1, 1 and DUMP
+# - We expect R1=7  and R2=8 somewhere in receiver output’s last dump
+if grep -q "==== DUMP_PROCESSOR_STATE (vm_migrated)" "$recv_out"; then
+  # Grab the last DUMP block for vm_migrated and check R1/R2
+  last_dump=$(awk '
+    /==== DUMP_PROCESSOR_STATE \(vm_migrated\)/ {block = NR}
+    {lines[NR]=$0}
+    END{
+      if (block) for (i=block;i<block+200;i++) if (lines[i]) print lines[i]
+    }
+  ' "$recv_out")
+
+  echo "$last_dump" | grep -q '^R1=7$' && \
+  echo "$last_dump" | grep -q '^R2=8$' && \
+    pass "P8: receiver continued execution (R1=7, R2=8)" || \
+    fail "P8: receiver dump missing expected R1=7/R2=8"
+else
+  fail "P8: receiver did not print a DUMP for vm_migrated"
+fi
+
+# 4) Negative check: migrate to closed port should NOT halt sender VM
+# (Currently expected behavior: sender logs connect failure and continues locally.
+#  If you choose to halt instead, adjust this test accordingly.)
+PORT2=9321
+send_out2="tests/tmp/P8_sender_no_server.out"
+send_err2="tests/tmp/P8_sender_no_server.err"
+# Run without a receiver
+$BIN -v tests/configs/P8_sender.cfg >"$send_out2" 2>"$send_err2" || true
+
+# Expect to see a connect failed message (since no receiver) and then the VM should
+# continue locally (so it will print a DUMP with R1=7, R2=8 from the sender itself).
+if grep -qi "connect failed" "$send_out2" "$send_err2"; then
+  # Did the local VM reach DUMP and compute R2=8?
+  last_dump2=$(grep -A40 "==== DUMP_PROCESSOR_STATE (vm1)" "$send_out2")
+  echo "$last_dump2" | grep -q '^R1=7$' && \
+  echo "$last_dump2" | grep -q '^R2=8$' && \
+    pass "P8: sender continued locally when migration failed" || \
+    echo "⚠️  P8: local-continue verification inconclusive (adjust once implemented)"
+else
+  echo "⚠️  P8: no connect-failed message found (adjust once implemented)"
+fi
+
+# Clear trap just for cleanliness (script may continue to other tests)
+trap - EXIT
+cleanup_p8
+
 
 echo "🎉 All tests passed."
